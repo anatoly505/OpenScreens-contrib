@@ -1258,11 +1258,18 @@ final class DownloadWriter: @unchecked Sendable {
                 stream.remainingResource = item.resourceForkSize
                 if item.dataSize == 0 { closeFile(&stream) }
             case .symbolicLink:
-                // Safe to recreate: names are unique and files are opened
-                // exclusively without following links.
+                // Only recreate relative links whose resolved target stays
+                // inside the downloaded tree; skip absolute or escaping links
+                // so a remote host cannot plant symlinks to local files.
+                guard let target = item.symbolicLinkTarget,
+                      let root = stream.topLevel,
+                      Self.isSafeRelativeSymlinkTarget(target, in: parent, within: root) else {
+                    stream.skipped.append(name)
+                    return
+                }
                 do {
                     try manager.createSymbolicLink(
-                        atPath: url.path, withDestinationPath: item.symbolicLinkTarget ?? "")
+                        atPath: url.path, withDestinationPath: target)
                 } catch {
                     stream.skipped.append(name)
                     return
@@ -1322,4 +1329,27 @@ final class DownloadWriter: @unchecked Sendable {
 
     private var finishedTotal: Int64 = 0
     private var finishedWritten: Int64 = 0
+
+    /// Accepts only non-empty relative symlink targets whose standardized
+    /// destination remains inside `root`.
+    private static func isSafeRelativeSymlinkTarget(
+        _ target: String,
+        in parent: URL,
+        within root: URL
+    ) -> Bool {
+        guard !target.isEmpty,
+              !target.hasPrefix("/"),
+              !target.utf8.contains(0) else {
+            return false
+        }
+        let parentDir = URL(fileURLWithPath: parent.path, isDirectory: true)
+        var rootPath = URL(fileURLWithPath: root.path, isDirectory: true)
+            .standardizedFileURL.path
+        while rootPath.count > 1, rootPath.hasSuffix("/") {
+            rootPath.removeLast()
+        }
+        let resolvedPath = URL(fileURLWithPath: target, relativeTo: parentDir)
+            .standardizedFileURL.path
+        return resolvedPath == rootPath || resolvedPath.hasPrefix(rootPath + "/")
+    }
 }

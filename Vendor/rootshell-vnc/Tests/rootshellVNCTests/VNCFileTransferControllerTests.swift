@@ -248,8 +248,9 @@ final class VNCFileTransferControllerTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: top.appendingPathComponent("empty").path))
     }
 
-    /// A dangling link followed by a file of the same name must not write
-    /// through the link to a path outside the download folder.
+    /// An escaping link (absolute or relative `..` outside the download tree)
+    /// must be skipped rather than created, and a subsequent file of the same
+    /// name must never write outside the download folder.
     func testWriterNeverWritesThroughALink() async throws {
         let folder = try temporaryFolder()
         let outside = try temporaryFolder().appendingPathComponent("escaped")
@@ -259,6 +260,7 @@ final class VNCFileTransferControllerTests: XCTestCase {
         feed(writer, [
             .item(session: 1, .init(kind: .folder, name: "top", level: 0)),
             .item(session: 1, .init(kind: .symbolicLink, name: "x", level: 1, symbolicLinkTarget: outside.path)),
+            .item(session: 1, .init(kind: .symbolicLink, name: "escape", level: 1, symbolicLinkTarget: "../../etc/passwd")),
             .item(session: 1, .init(kind: .file, name: "x", level: 1, dataSize: 4)),
             .fileData(session: 1, Data("evil".utf8)),
             .end(session: 1, status: 0),
@@ -266,7 +268,9 @@ final class VNCFileTransferControllerTests: XCTestCase {
         let finished = try await events.finished()
         XCTAssertFalse(FileManager.default.fileExists(atPath: outside.path))
         let top = try XCTUnwrap(finished.url)
-        XCTAssertEqual(try String(contentsOf: top.appendingPathComponent("x 2"), encoding: .utf8), "evil")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: top.appendingPathComponent("escape").path))
+        XCTAssertEqual(try String(contentsOf: top.appendingPathComponent("x"), encoding: .utf8), "evil")
+        XCTAssertNotNil(finished.error)
     }
 
     func testWriterReportsMacErrors() async throws {
