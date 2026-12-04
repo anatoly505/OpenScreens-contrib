@@ -49,6 +49,10 @@ public struct VNCFileTransfer: Identifiable, Equatable, Sendable {
     }
 }
 
+/// The upload's transport vanished mid-stream (a drop, not a user cancel).
+/// The job is parked for the reconnect rather than failed.
+private struct UploadInterrupted: Error {}
+
 /// Drag-and-drop file transfer with a Mac. Uploads follow a drop on the
 /// remote screen; downloads start when a drag on the Mac is released over
 /// the host's download target (``dragOutTarget``).
@@ -110,7 +114,11 @@ public final class VNCFileTransferController {
         if let job = uploads[id] {
             job.stagingTask?.cancel()
             job.timeout?.cancel()
-            if let run = job.runTask, !job.streamFinished {
+            // A parked upload has no worker to stop the Mac's sessions, and the
+            // transport it would send on is already gone.
+            if job.awaitingReconnect {
+                finishUpload(id, state: .cancelled)
+            } else if let run = job.runTask, !job.streamFinished {
                 // runUpload stops the Mac's sessions once its worker has exited,
                 // so a stop never overtakes a chunk already being sent.
                 job.cancelRequested = true
@@ -164,6 +172,13 @@ public final class VNCFileTransferController {
     func updateSupport(upload: Bool, download: Bool) {
         canUpload = upload
         canDownload = download
+        // A reconnect's ServerInit is the first moment an upload parked by
+        // `transportDidEnd` has somewhere to go again.
+        if upload {
+            for job in uploads.values where job.awaitingReconnect {
+                startUploadIfReady(job)
+            }
+        }
     }
 
     func transportDidEnd() {
@@ -176,12 +191,28 @@ public final class VNCFileTransferController {
         remoteDragInProgress = false
         remoteDragOverTarget = false
         let message = String(localized: "The connection closed.", bundle: .module)
+        // Uploads already on the wire survive the drop: the session's reconnect
+        // policy usually brings the screen back within seconds, and failing the
+        // copy here is what made an upload die on a blip the user never saw.
+        // They wait for `updateSupport` instead. Downloads cannot be resumed
+        // that way — the Mac's side is gone and the partial tree on disk is all
+        // there is — so they fail as before.
+        let willReconnect = session?.isReconnecting == true
         for transfer in transfers where transfer.isActive {
             if let job = uploads[transfer.id] {
                 job.stagingTask?.cancel()
                 job.runTask?.cancel()
+                job.runTask = nil
                 job.timeout?.cancel()
-                finishUpload(transfer.id, state: .failed(message))
+                job.timeout = nil
+                job.openSessions.removeAll()
+                job.streamFinished = false
+                if willReconnect, job.staged != nil, job.destination != nil {
+                    job.awaitingReconnect = true
+                    update(transfer.id) { $0.state = .preparing }
+                } else {
+                    finishUpload(transfer.id, state: .failed(message))
+                }
             } else if let job = downloads[transfer.id] {
                 job.writer.discard()
                 finishDownload(transfer.id, state: .failed(message))
@@ -408,14 +439,41 @@ public final class VNCFileTransferController {
         guard job.runTask == nil,
               let staged = job.staged,
               let destination = job.destination else { return }
+        // While a reconnect is in flight there is no transport to send on; the
+        // reconnect's ServerInit brings capabilities back and calls this again.
         guard let transport = session?.activeTransport else {
+            if session?.isReconnecting == true {
+                job.awaitingReconnect = true
+                return
+            }
             finishUpload(job.id, state: .failed(String(
                 localized: "The connection closed.", bundle: .module)))
             return
         }
-        job.runTask = Task { [weak self] in
-            await self?.runUpload(job, staged: staged, destination: destination, transport: transport)
+        job.awaitingReconnect = false
+        // The Mac accepted this drop before the break. Its upload session is
+        // gone with the connection, so the files are announced again from the
+        // start; names the Mac already created come out numbered rather than
+        // overwritten.
+        if !job.announcedSessions.isEmpty {
+            job.failure = String(localized: "The connection dropped while copying. It was restarted after reconnecting.", bundle: .module)
+            job.announcedSessions = []
+            // `runUpload` walks the staged tree again and recomputes which
+            // special files were skipped; keeping the old list would report
+            // each of them twice.
+            job.stagingFailures = []
         }
+        job.runTask = Task { [weak self] in
+            await self?.runUpload(
+                job, staged: staged, destination: destination, transport: transport)
+        }
+    }
+
+    /// The live transport for one message, or nil while a reconnect is between
+    /// sockets. Read from the main actor for every message the upload sends, so
+    /// a reconnect that lands mid-transfer is picked up by the next one.
+    private func currentUploadTransport() -> TransportSession? {
+        session?.uploadTransport()
     }
 
     private func runUpload(
@@ -444,6 +502,7 @@ public final class VNCFileTransferController {
             owners[session] = id
             job.openSessions.insert(session)
         }
+        job.announcedSessions = sessions
         update(id) {
             $0.state = .transferring
             $0.totalBytes = plan.reduce(0) { $0 + $1.bytes }
@@ -458,12 +517,17 @@ public final class VNCFileTransferController {
         }
         // Detached so file reads stay off the main actor; cancelling the run
         // task must reach it explicitly.
-        let worker = Task.detached {
+        let worker = Task.detached { [weak session] in
             try await UploadPlan.stream(
                 plan,
                 sessions: sessions,
                 destination: destination,
-                transport: transport,
+                transport: { @Sendable [weak session] in
+                    guard let transport = await session?.uploadTransport() else {
+                        throw UploadInterrupted()
+                    }
+                    return transport
+                },
                 progress: progress)
         }
         do {
@@ -474,6 +538,14 @@ public final class VNCFileTransferController {
             }
         } catch {
             guard uploads[id] != nil else { return }
+            job.runTask = nil
+            if error is UploadInterrupted {
+                // The socket went away under us. The connection's own teardown
+                // decides what happens next: `transportDidEnd` either parks the
+                // job for a reconnect or fails it outright.
+                job.awaitingReconnect = true
+                return
+            }
             for session in job.openSessions {
                 send(AppleFileTransferProtocol.stopMessage(session: session))
             }
@@ -482,6 +554,7 @@ public final class VNCFileTransferController {
                 : .failed(error.localizedDescription))
             return
         }
+        job.runTask = nil
         guard uploads[id] != nil else { return }
         progress.flush()
         job.streamFinished = true
@@ -626,6 +699,24 @@ public final class VNCFileTransferController {
         change(&transfers[index])
     }
 
+    /// Starts an upload and leaves it mid-stream without a live transport, so
+    /// the reconnect rules can be exercised by a test.
+    func startUploadForTesting(_ urls: [URL], destination: String) {
+        let transfer = VNCFileTransfer(
+            id: UUID(),
+            direction: .upload,
+            name: Self.displayName(urls.map(\.lastPathComponent)),
+            itemCount: urls.count,
+            state: .transferring,
+            remoteFolder: destination)
+        transfers.append(transfer)
+        let job = UploadJob(id: transfer.id, handle: 0)
+        job.staged = urls
+        job.destination = destination
+        job.announcedSessions = [makeSessionID()]
+        uploads[transfer.id] = job
+    }
+
     static func displayName(_ names: [String]) -> String {
         if names.count == 1, let name = names.first { return name }
         return String(localized: "\(names.count) items", bundle: .module)
@@ -766,8 +857,18 @@ private final class UploadJob {
     var runTask: Task<Void, Never>?
     var timeout: Task<Void, Never>?
     var openSessions: Set<UInt32> = []
+    /// The session IDs sent to the Mac so far, per planned root. Kept apart
+    /// from `openSessions`, which empties as the Mac confirms: a restart after
+    /// a reconnect has to announce every root again, including the ones that
+    /// already ended.
+    var announcedSessions: [UInt32] = []
     var streamFinished = false
     var cancelRequested = false
+    /// The run task exited because the transport went away and a reconnect is
+    /// expected to bring a new one. The job stays active until that either
+    /// happens or the reconnect gives up, so an upload outlives the blip that
+    /// killed the socket instead of failing where the user can see it.
+    var awaitingReconnect = false
     var stagingFailures: [String] = []
     var failure: String?
 
@@ -902,20 +1003,31 @@ private enum UploadPlan {
     }
 
     /// Every session's start goes first, then each session in turn.
+    ///
+    /// `transport` is asked for again before every message rather than being
+    /// captured once. A reconnecting session replaces its transport wholesale
+    /// (``VNCSession/activeTransport`` becomes nil, then a new session), and an
+    /// upload that held the old one would spend the rest of its life writing
+    /// into a closed socket: the Mac never sees the remainder of the files and
+    /// the user is told the connection closed even though the screen came back.
+    /// Asking per message means a reconnect that lands between two chunks is
+    /// invisible here, and one that lands mid-chunk surfaces as a send failure
+    /// the caller retries on the new transport.
     static func stream(
         _ roots: [Root],
         sessions: [UInt32],
         destination: String,
-        transport: TransportSession,
+        transport: @escaping @Sendable () async throws -> TransportSession,
         progress: ProgressThrottle
     ) async throws {
         for session in sessions {
-            try await transport.sendAppleFileTransferMessage(
+            try await transport().sendAppleFileTransferMessage(
                 AppleFileTransferProtocol.startUploadMessage(
                     session: session, destinationPath: destination))
         }
         for (root, session) in zip(roots, sessions) {
-            try await transport.sendAppleFileTransferMessage(
+            try Task.checkCancellation()
+            try await transport().sendAppleFileTransferMessage(
                 AppleFileTransferProtocol.summaryMessage(
                     session: session,
                     totalBytes: UInt64(root.bytes),
@@ -923,7 +1035,7 @@ private enum UploadPlan {
                     folderCount: UInt64(root.folderCount)))
             for (item, url) in root.items {
                 try Task.checkCancellation()
-                try await transport.sendAppleFileTransferMessage(
+                try await transport().sendAppleFileTransferMessage(
                     AppleFileTransferProtocol.itemMessage(session: session, item: item))
                 guard item.kind == .file, item.dataSize > 0, let url else { continue }
                 let handle = try FileHandle(forReadingFrom: url)
@@ -935,13 +1047,14 @@ private enum UploadPlan {
                     guard let chunk = try handle.read(upToCount: count), !chunk.isEmpty else {
                         throw CocoaError(.fileReadUnknown, userInfo: [NSFilePathErrorKey: url.path])
                     }
-                    try await transport.sendAppleFileTransferMessage(
+                    try await transport().sendAppleFileTransferMessage(
                         AppleFileTransferProtocol.fileDataMessage(session: session, bytes: chunk))
                     remaining -= UInt64(chunk.count)
                     progress.add(chunk.count)
                 }
             }
-            try await transport.sendAppleFileTransferMessage(
+            try Task.checkCancellation()
+            try await transport().sendAppleFileTransferMessage(
                 AppleFileTransferProtocol.endSessionMessage(session: session))
         }
     }

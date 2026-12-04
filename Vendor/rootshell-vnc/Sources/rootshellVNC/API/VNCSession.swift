@@ -3177,6 +3177,17 @@ public final class VNCSession {
 
     private func handleDisconnected() {
         logger.info("Disconnected")
+        let willReconnect = reconnectTask != nil || Self.canRecoverConnection(
+            intentionallyDisconnected: intentionallyDisconnected,
+            endedByRemoteUser: endedByRemoteUser,
+            hasEstablishedConnection: hasEstablishedConnection,
+            hasCredentials: activeCredentials != nil,
+            policy: configuration.reconnectionPolicy)
+        // Told before the teardown, because a file upload decides there whether
+        // the lost socket is a blip worth waiting out or the end of the copy.
+        connectionState = willReconnect
+            ? .reconnecting(attempt: 1, delay: 0)
+            : connectionState
         cleanupTransport(clearCredentials: intentionallyDisconnected)
 
         // A manual configuration restart or media-bootstrap recovery already
@@ -3189,12 +3200,7 @@ public final class VNCSession {
             // Not a fault to recover from, now or on a later foreground edge.
             automaticRecoveryDeclined = true
         }
-        guard !intentionallyDisconnected,
-              !endedByRemoteUser,
-              hasEstablishedConnection,
-              activeCredentials != nil,
-              configuration.reconnectionPolicy.isEnabled,
-              configuration.reconnectionPolicy.maximumAttempts > 0 else {
+        guard willReconnect else {
             connectionState = .disconnected
             return
         }
@@ -3218,6 +3224,23 @@ public final class VNCSession {
         #endif
 
         scheduleReconnect()
+    }
+
+    /// The same gate `handleDisconnected` uses to choose between a reconnect
+    /// and a terminal close, lifted out so the teardown can be told first.
+    private static func canRecoverConnection(
+        intentionallyDisconnected: Bool,
+        endedByRemoteUser: Bool,
+        hasEstablishedConnection: Bool,
+        hasCredentials: Bool,
+        policy: VNCReconnectionPolicy
+    ) -> Bool {
+        !intentionallyDisconnected
+            && !endedByRemoteUser
+            && hasEstablishedConnection
+            && hasCredentials
+            && policy.isEnabled
+            && policy.maximumAttempts > 0
     }
 
     // MARK: - Private: Helpers
@@ -4390,6 +4413,25 @@ public final class VNCSession {
     }
 
     var activeTransport: TransportSession? { transportSession }
+
+    /// The transport an in-flight upload should send its next message on.
+    ///
+    /// Nil while a reconnect is between sockets: the old transport is gone and
+    /// the replacement has not finished its handshake. The upload treats that
+    /// as "interrupted", parks itself, and resumes once capabilities return.
+    func uploadTransport() -> TransportSession? { transportSession }
+
+    /// The session lost its socket and is trying to come back. File transfers
+    /// read this to decide whether a dead transport means "retry shortly" or
+    /// "give up".
+    var isReconnecting: Bool { connectionState.isReconnecting }
+
+    /// Puts the session in the state `handleDisconnected` publishes before a
+    /// reconnect, so the file-transfer parking rule can be exercised without a
+    /// live server dropping out.
+    func simulateReconnectingForTesting() {
+        connectionState = .reconnecting(attempt: 1, delay: 0)
+    }
 
     /// Append input to one ordered, bounded pump. Redundant pointer positions
     /// and queued continuous-scroll samples are coalesced while button/key and

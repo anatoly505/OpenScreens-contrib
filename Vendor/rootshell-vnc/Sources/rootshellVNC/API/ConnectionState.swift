@@ -50,6 +50,16 @@ public enum VNCConnectionState: Sendable, Equatable {
         }
     }
 
+    /// Whether the session lost its connection and intends to come back.
+    ///
+    /// Work that can be picked up again — a file upload whose transport died —
+    /// is parked rather than failed while this is true, and resumed when the
+    /// replacement session reports its capabilities.
+    public var isReconnecting: Bool {
+        if case .reconnecting = self { return true }
+        return false
+    }
+
     /// Whether the session is in a terminal state that allows reconnection.
     public var canConnect: Bool {
         switch self {

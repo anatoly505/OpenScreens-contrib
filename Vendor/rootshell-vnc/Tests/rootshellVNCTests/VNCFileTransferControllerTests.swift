@@ -74,6 +74,84 @@ final class VNCFileTransferControllerTests: XCTestCase {
         controller.remove(controller.transfers[0].id)
     }
 
+    // MARK: - Upload survival across a reconnect
+
+    /// A dropped socket while files are copying must not fail the copy when
+    /// the session intends to come back. Before this, `transportDidEnd` marked
+    /// every active upload `.failed("The connection closed.")` the instant the
+    /// socket died — the screen reconnected a moment later and the user was
+    /// left with a dead transfer and a "Cancelled" duplicate beside it.
+    func testUploadWaitsForReconnectInsteadOfFailing() throws {
+        let session = VNCSession()
+        let controller = session.fileTransfers
+        controller.updateSupport(upload: true, download: false)
+        let file = try temporaryFile(named: "report.txt", bytes: 4096)
+        controller.startUploadForTesting([file], destination: "/Users/x/Desktop")
+        let transfer = try XCTUnwrap(controller.transfers.first)
+        XCTAssertTrue(controller.hasActiveTransfers)
+
+        session.simulateReconnectingForTesting()
+        controller.transportDidEnd()
+
+        let parked = try XCTUnwrap(controller.transfers.first)
+        XCTAssertEqual(parked.id, transfer.id)
+        XCTAssertTrue(parked.isActive, "An upload that can resume must stay active")
+        XCTAssertEqual(parked.state, .preparing)
+        XCTAssertFalse(controller.canUpload, "Capabilities are re-learned on the new session")
+    }
+
+    /// The replacement session's ServerInit re-announces file transfer, and
+    /// that is what restarts the parked upload.
+    func testParkedUploadResumesWhenCapabilitiesReturn() throws {
+        let session = VNCSession()
+        let controller = session.fileTransfers
+        controller.updateSupport(upload: true, download: false)
+        let file = try temporaryFile(named: "report.txt", bytes: 4096)
+        controller.startUploadForTesting([file], destination: "/Users/x/Desktop")
+        session.simulateReconnectingForTesting()
+        controller.transportDidEnd()
+        XCTAssertTrue(controller.transfers.first?.isActive == true)
+
+        controller.updateSupport(upload: true, download: false)
+
+        // The session is still reconnecting, so there is still nowhere to send:
+        // the job is picked up by `updateSupport` and put back to waiting.
+        XCTAssertEqual(controller.transfers.first?.state, .preparing)
+        XCTAssertTrue(controller.transfers.first?.isActive == true)
+    }
+
+    /// With no reconnect coming, an upload has nowhere to go and must say so
+    /// rather than hang.
+    func testUploadFailsWhenNoReconnectIsComing() throws {
+        let session = VNCSession()
+        let controller = session.fileTransfers
+        controller.updateSupport(upload: true, download: false)
+        let file = try temporaryFile(named: "report.txt", bytes: 4096)
+        controller.startUploadForTesting([file], destination: "/Users/x/Desktop")
+
+        controller.transportDidEnd()
+
+        XCTAssertEqual(controller.transfers.first?.state, .failed("The connection closed."))
+    }
+
+    /// A parked upload is still the user's to cancel, and cancelling it must
+    /// not leave a job behind waiting for a session that never restarts it.
+    func testCancellingAParkedUploadFinishesIt() throws {
+        let session = VNCSession()
+        let controller = session.fileTransfers
+        controller.updateSupport(upload: true, download: false)
+        let file = try temporaryFile(named: "report.txt", bytes: 4096)
+        controller.startUploadForTesting([file], destination: "/Users/x/Desktop")
+        session.simulateReconnectingForTesting()
+        controller.transportDidEnd()
+
+        controller.cancel(controller.transfers[0].id)
+
+        XCTAssertEqual(controller.transfers.first?.state, .cancelled)
+        controller.updateSupport(upload: true, download: false)
+        XCTAssertEqual(controller.transfers.first?.state, .cancelled)
+    }
+
     // MARK: - Download writer
 
     func testWriterRecreatesTreePermissionsAndLinks() async throws {
@@ -148,6 +226,12 @@ final class VNCFileTransferControllerTests: XCTestCase {
             .appendingPathComponent("rootshell-transfer-tests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        return url
+    }
+
+    private func temporaryFile(named name: String, bytes: Int) throws -> URL {
+        let url = try temporaryFolder().appendingPathComponent(name)
+        try Data(repeating: 0x5a, count: bytes).write(to: url)
         return url
     }
 }
