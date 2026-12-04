@@ -1,4 +1,5 @@
 import XCTest
+@testable import RFBProtocol
 @testable import RFBTransport
 @testable import rootshellVNC
 
@@ -152,6 +153,73 @@ final class VNCFileTransferControllerTests: XCTestCase {
         XCTAssertEqual(controller.transfers.first?.state, .cancelled)
     }
 
+    /// A mid-write NWError 89 ("Send error: ... Operation canceled") or closed
+    /// socket must be classified as a transport interruption so the upload can
+    /// park for reconnect rather than failing before `transportDidEnd()` runs.
+    func testSendIOErrorsAreClassifiedAsTransportInterruptions() {
+        XCTAssertTrue(VNCFileTransferController.isTransportInterruption(
+            VNCProtocolError.ioError("Send error: The operation couldn’t be completed. (Network.NWError error 89 - Operation canceled)")))
+        XCTAssertTrue(VNCFileTransferController.isTransportInterruption(
+            VNCProtocolError.connectionClosed))
+        XCTAssertTrue(VNCFileTransferController.isTransportInterruption(
+            VNCProtocolError.timeout))
+        XCTAssertFalse(VNCFileTransferController.isTransportInterruption(
+            VNCProtocolError.protocolViolation("Bad frame")))
+        XCTAssertFalse(VNCFileTransferController.isTransportInterruption(
+            CocoaError(.fileReadNoSuchFile)))
+    }
+
+    /// Reproduces the race where `tcp.close()` cancels an in-flight write with
+    /// NWError 89 before `transportDidEnd()` reaches the main actor: the upload
+    /// must park for reconnect instead of failing with `I/O error: Send error`.
+    func testMidWriteNWError89ParksUploadUntilReconnect() async throws {
+        let connection = FailingAfterWritesRFBConnection(
+            failAfterWriteCount: 2,
+            error: VNCProtocolError.ioError(
+                "Send error: The operation couldn’t be completed. (Network.NWError error 89 - Operation canceled)"))
+        let transport = TransportSession(
+            host: "apple.test", port: 5900, password: "",
+            preferredEncodings: [.raw], connection: connection)
+        let session = VNCSession()
+        session.setTransportForTesting(transport)
+        let controller = session.fileTransfers
+        controller.updateSupport(upload: true, download: false)
+
+        let fileA = try temporaryFile(named: "Кириллица один.png", bytes: 96 * 1024)
+        let fileB = try temporaryFile(named: "Кириллица два.png", bytes: 96 * 1024)
+        controller.upload([fileA, fileB], toRemoteFolder: "/Users/x/Desktop")
+
+        // Wait until the worker hits the injected NWError 89 send failure.
+        let hitFailure = await Self.waitUntil { await connection.didFail }
+        XCTAssertTrue(hitFailure)
+        // Let runUpload's catch block run on @MainActor BEFORE transportDidEnd.
+        for _ in 0..<10 {
+            if controller.transfers.first?.state == .preparing { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        let transfer = try XCTUnwrap(controller.transfers.first)
+        XCTAssertEqual(transfer.state, .preparing, "NWError 89 mid-write must park the upload, not fail it")
+        XCTAssertTrue(transfer.isActive)
+
+        // Now handleDisconnected() arrives on @MainActor with reconnect enabled.
+        session.simulateReconnectingForTesting()
+        session.setTransportForTesting(nil)
+        controller.transportDidEnd()
+
+        XCTAssertEqual(controller.transfers.first?.state, .preparing)
+        XCTAssertTrue(controller.transfers.first?.isActive == true)
+    }
+
+    private static func waitUntil(seconds: Double = 3, _ condition: () async -> Bool) async -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            if await condition() { return true }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return await condition()
+    }
+
     // MARK: - Download writer
 
     func testWriterRecreatesTreePermissionsAndLinks() async throws {
@@ -253,4 +321,29 @@ private final class WriterEvents {
         XCTFail("Writer never finished")
         throw Timeout()
     }
+}
+
+private actor FailingAfterWritesRFBConnection: RFBConnection {
+    private let failAfterWriteCount: Int
+    private let error: VNCProtocolError
+    private var writes = 0
+    private(set) var didFail = false
+
+    init(failAfterWriteCount: Int, error: VNCProtocolError) {
+        self.failAfterWriteCount = failAfterWriteCount
+        self.error = error
+    }
+
+    func connect() async throws {}
+    func read(exactly _: Int) async throws -> Data { throw VNCProtocolError.connectionClosed }
+    func read(upTo _: Int) async throws -> Data { throw VNCProtocolError.connectionClosed }
+    func send(_: Data) async throws {
+        writes += 1
+        if writes > failAfterWriteCount {
+            didFail = true
+            throw error
+        }
+    }
+    func close() {}
+    func setDisconnectHandler(_: (@Sendable (VNCProtocolError) -> Void)?) {}
 }

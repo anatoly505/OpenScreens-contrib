@@ -640,6 +640,15 @@ public actor TransportSession {
     private var applePreviousMediaServerPacketID: UInt32 = 0
     private var appleMediaServerPacketID: UInt32 = 0
     private var appleMediaClientPacketID: UInt32 = 0
+    /// Serializes outbound control-channel writes (encrypt + packet ID update +
+    /// socket send) in strict FIFO order. Without this, Swift actor reentrancy
+    /// lets concurrent callers (for example a file upload worker and pointer
+    /// events from the input pump) interleave records of a split payload or
+    /// land stateful ComCryption frames out of order on TCP, which causes the
+    /// remote Mac's screensharingd to reset the connection immediately.
+    private var controlSendInFlight = false
+    private var controlSendWaiters: [(id: UInt64, continuation: CheckedContinuation<Void, Error>)] = []
+    private var nextControlSendWaiterID: UInt64 = 0
 
     /// Password-only VNC authentication proves access without producing the
     /// Apple session key used by the encrypted media control channel. In that
@@ -4395,23 +4404,112 @@ public actor TransportSession {
         }
     }
 
-    private func sendClientPayload(_ payload: Data) async throws {
-        if acceptedAppleMediaStream {
-            let label = hasEncryptedAppleMediaControl
-                ? "client encrypted payload"
-                : "client plaintext media payload"
-            traceAppleMediaClientPayload(label: label, payload: payload)
-            try await sendAppleMediaControlPayload(payload)
-        } else {
-            if requestAppleMediaStream {
-                traceAppleMediaClientPayload(label: "client plaintext payload", payload: payload)
+    private func withSerializedControlSend<T>(
+        _ operation: () async throws -> T
+    ) async throws -> T {
+        try await acquireControlSendTurn()
+        defer { releaseControlSendTurn() }
+        try Task.checkCancellation()
+        return try await operation()
+    }
+
+    private func acquireControlSendTurn() async throws {
+        try Task.checkCancellation()
+        if !controlSendInFlight {
+            controlSendInFlight = true
+            return
+        }
+        nextControlSendWaiterID &+= 1
+        let waiterID = nextControlSendWaiterID
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if !controlSendInFlight {
+                    controlSendInFlight = true
+                    continuation.resume()
+                } else if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                } else {
+                    controlSendWaiters.append((id: waiterID, continuation: continuation))
+                }
             }
-            try await sendControlChannel(payload)
+        } onCancel: {
+            Task { await self.cancelControlSendWaiter(id: waiterID) }
         }
     }
 
+    private func cancelControlSendWaiter(id: UInt64) {
+        guard let index = controlSendWaiters.firstIndex(where: { $0.id == id }) else {
+            return
+        }
+        let waiter = controlSendWaiters.remove(at: index)
+        waiter.continuation.resume(throwing: CancellationError())
+    }
+
+    private func releaseControlSendTurn() {
+        if !controlSendWaiters.isEmpty {
+            let next = controlSendWaiters.removeFirst()
+            next.continuation.resume()
+        } else {
+            controlSendInFlight = false
+        }
+    }
+
+    func configureAppleMediaComCryptionForTesting(key: Data, iv: Data) throws {
+        acceptedAppleMediaStream = true
+        appleMediaComCryptionChannel = try AppleComCryptionChannel(key: key, iv: iv)
+        appleMediaClientPacketID = 0
+    }
+
+    private func sendClientPayload(_ payload: Data) async throws {
+        try await withSerializedControlSend {
+            if acceptedAppleMediaStream {
+                let label = hasEncryptedAppleMediaControl
+                    ? "client encrypted payload"
+                    : "client plaintext media payload"
+                traceAppleMediaClientPayload(label: label, payload: payload)
+                try await sendAppleMediaControlPayloadLocked(payload)
+            } else {
+                if requestAppleMediaStream {
+                    traceAppleMediaClientPayload(label: "client plaintext payload", payload: payload)
+                }
+                try await sendControlChannel(payload)
+            }
+        }
+    }
+
+    /// Maximum plaintext bytes placed into a single Apple High Performance
+    /// encrypted control record. ComCryption frames each record with a 16-bit
+    /// length prefix (max 65,520 block-aligned bytes) plus 2-byte length,
+    /// padding, and a 20-byte SHA-1 trailer, so up to 65,498 plaintext bytes
+    /// fit in one record (65,488 for AES-CBC with random IV + PKCS#7 padding).
+    /// Keeping this at 60 KiB ensures every 32 KiB file-transfer chunk
+    /// (32,786 bytes framed) stays in a single encrypted record while larger
+    /// payloads (such as rich/image clipboards) are split across consecutive
+    /// records under the serialized send lock.
+    static let appleMediaMaxRecordPayload = 60 * 1024
+
     private func sendAppleMediaControlPayload(_ payload: Data) async throws {
+        try await withSerializedControlSend {
+            try await sendAppleMediaControlPayloadLocked(payload)
+        }
+    }
+
+    private func sendAppleMediaControlPayloadLocked(_ payload: Data) async throws {
         dumpAppleMediaClientRecordIfRequested(payload)
+        if payload.count > Self.appleMediaMaxRecordPayload,
+           appleMediaComCryptionChannel != nil || appleEncryptedControlChannel != nil {
+            var offset = payload.startIndex
+            while offset < payload.endIndex {
+                let end = min(payload.endIndex, offset + Self.appleMediaMaxRecordPayload)
+                try await sendSingleAppleMediaControlRecord(Data(payload[offset..<end]))
+                offset = end
+            }
+            return
+        }
+        try await sendSingleAppleMediaControlRecord(payload)
+    }
+
+    private func sendSingleAppleMediaControlRecord(_ payload: Data) async throws {
         if let channel = appleMediaComCryptionChannel {
             let encrypted = try channel.encryptPayload(payload, packetID: appleMediaClientPacketID)
             appleMediaClientPacketID &+= 1
@@ -4459,6 +4557,7 @@ public actor TransportSession {
         traceAppleMediaClientFrame(label: "client AES frame", payload: payload, framed: framed)
         try await sendControlChannel(framed)
     }
+
 
     private nonisolated func traceAppleMediaClientPayload(label: String, payload: Data) {
         guard VNCDiagnostics.isEnabled(

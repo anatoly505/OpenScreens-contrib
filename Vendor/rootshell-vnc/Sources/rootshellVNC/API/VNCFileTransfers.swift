@@ -96,6 +96,7 @@ public final class VNCFileTransferController {
     static let dragThreshold = 16
     static let dropTimeout: Duration = .seconds(20)
     static let completionTimeout: Duration = .seconds(30)
+    static let interruptDisconnectGrace: Duration = .seconds(5)
     static let dragOutReplyWindow: Duration = .seconds(10)
     static let escapeKeysym: UInt32 = 0xff1b
 
@@ -201,6 +202,7 @@ public final class VNCFileTransferController {
         for transfer in transfers where transfer.isActive {
             if let job = uploads[transfer.id] {
                 job.stagingTask?.cancel()
+                job.runGeneration &+= 1
                 job.runTask?.cancel()
                 job.runTask = nil
                 job.timeout?.cancel()
@@ -451,6 +453,8 @@ public final class VNCFileTransferController {
             return
         }
         job.awaitingReconnect = false
+        job.timeout?.cancel()
+        job.timeout = nil
         // The Mac accepted this drop before the break. Its upload session is
         // gone with the connection, so the files are announced again from the
         // start; names the Mac already created come out numbered rather than
@@ -463,9 +467,15 @@ public final class VNCFileTransferController {
             // each of them twice.
             job.stagingFailures = []
         }
+        job.runGeneration &+= 1
+        let generation = job.runGeneration
         job.runTask = Task { [weak self] in
             await self?.runUpload(
-                job, staged: staged, destination: destination, transport: transport)
+                job,
+                generation: generation,
+                staged: staged,
+                destination: destination,
+                transport: transport)
         }
     }
 
@@ -476,8 +486,21 @@ public final class VNCFileTransferController {
         session?.uploadTransport()
     }
 
+    static func isTransportInterruption(_ error: Error) -> Bool {
+        if error is UploadInterrupted { return true }
+        guard let protocolError = error as? VNCProtocolError else { return false }
+        switch protocolError {
+        case .connectionClosed, .ioError, .timeout:
+            return true
+        case .authenticationFailed, .unsupportedVersion, .unsupportedEncoding,
+             .protocolViolation, .unexpectedMessage:
+            return false
+        }
+    }
+
     private func runUpload(
         _ job: UploadJob,
+        generation: UInt64,
         staged: [URL],
         destination: String,
         transport: TransportSession
@@ -487,11 +510,15 @@ public final class VNCFileTransferController {
         do {
             plan = try await Task.detached { try UploadPlan.make(staged) }.value
         } catch {
+            guard uploads[id] === job, job.runGeneration == generation else { return }
+            job.runTask = nil
             finishUpload(id, state: .failed(error.localizedDescription))
             return
         }
         // Cancelled while planning: nothing has reached the Mac yet.
-        guard !Task.isCancelled, uploads[id] != nil else {
+        guard uploads[id] === job, job.runGeneration == generation else { return }
+        guard !Task.isCancelled else {
+            job.runTask = nil
             finishUpload(id, state: .cancelled)
             return
         }
@@ -505,6 +532,7 @@ public final class VNCFileTransferController {
         job.announcedSessions = sessions
         update(id) {
             $0.state = .transferring
+            $0.completedBytes = 0
             $0.totalBytes = plan.reduce(0) { $0 + $1.bytes }
             $0.itemCount = plan.count + job.stagingFailures.count
             $0.name = Self.displayName(plan.map(\.name) + job.stagingFailures)
@@ -537,25 +565,49 @@ public final class VNCFileTransferController {
                 worker.cancel()
             }
         } catch {
-            guard uploads[id] != nil else { return }
+            guard uploads[id] === job, job.runGeneration == generation else { return }
             job.runTask = nil
-            if error is UploadInterrupted {
-                // The socket went away under us. The connection's own teardown
-                // decides what happens next: `transportDidEnd` either parks the
-                // job for a reconnect or fails it outright.
+            if job.cancelRequested {
+                for session in job.openSessions {
+                    send(AppleFileTransferProtocol.stopMessage(session: session))
+                }
+                finishUpload(id, state: .cancelled)
+                return
+            }
+            if Self.isTransportInterruption(error) {
+                // The socket went away mid-stream (for example NWError 89 when
+                // the peer reset or the path dropped before `transportDidEnd`
+                // arrived on the main actor). Park the job so `transportDidEnd`
+                // can wait for the reconnect or fail with "The connection closed.".
+                for session in job.openSessions { owners[session] = nil }
+                job.openSessions.removeAll()
                 job.awaitingReconnect = true
+                update(id) { $0.state = .preparing }
+                if session?.isReconnecting != true {
+                    let message = error.localizedDescription
+                    job.timeout?.cancel()
+                    job.timeout = Task { [weak self] in
+                        try? await Task.sleep(for: Self.interruptDisconnectGrace)
+                        guard !Task.isCancelled,
+                              let self,
+                              self.uploads[id] === job,
+                              job.awaitingReconnect,
+                              self.session?.isReconnecting != true else { return }
+                        self.finishUpload(id, state: .failed(message))
+                    }
+                }
                 return
             }
             for session in job.openSessions {
                 send(AppleFileTransferProtocol.stopMessage(session: session))
             }
-            finishUpload(id, state: job.cancelRequested || error is CancellationError
+            finishUpload(id, state: error is CancellationError
                 ? .cancelled
                 : .failed(error.localizedDescription))
             return
         }
+        guard uploads[id] === job, job.runGeneration == generation else { return }
         job.runTask = nil
-        guard uploads[id] != nil else { return }
         progress.flush()
         job.streamFinished = true
         if job.openSessions.isEmpty {
@@ -566,7 +618,7 @@ public final class VNCFileTransferController {
         // incomplete, so a missing confirmation is a failure.
         job.timeout = Task { [weak self] in
             try? await Task.sleep(for: Self.completionTimeout)
-            guard !Task.isCancelled, let self, self.uploads[id] != nil else { return }
+            guard !Task.isCancelled, let self, self.uploads[id] === job else { return }
             self.finishUpload(id, state: .failed(job.failure ?? String(
                 localized: "The Mac didn't confirm the upload.", bundle: .module)))
         }
@@ -855,6 +907,9 @@ private final class UploadJob {
     var stagingFolder: URL?
     var stagingTask: Task<Void, Never>?
     var runTask: Task<Void, Never>?
+    /// Monotonic token per `runUpload` invocation so a superseded/cancelled run
+    /// unwinding after `transportDidEnd()` cannot clobber a parked or restarted job.
+    var runGeneration: UInt64 = 0
     var timeout: Task<Void, Never>?
     var openSessions: Set<UInt32> = []
     /// The session IDs sent to the Mac so far, per planned root. Kept apart

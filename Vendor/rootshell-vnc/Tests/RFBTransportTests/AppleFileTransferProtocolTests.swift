@@ -137,4 +137,128 @@ final class AppleFileTransferProtocolTests: XCTestCase {
             XCTAssertEqual(appleRFBServerMessageOffset(in: prefix), 0, "prefix \(length)")
         }
     }
+
+    func testFileDataChunkFitsSingleAppleMediaRecordAndCyrillicNamesRoundTrip() throws {
+        let fullChunk = P.fileDataMessage(session: 1, bytes: Data(repeating: 0xAB, count: P.dataChunkSize))
+        XCTAssertLessThanOrEqual(
+            fullChunk.count,
+            TransportSession.appleMediaMaxRecordPayload,
+            "A full 32 KiB fileDataMessage (32,786 bytes) must fit inside one Apple media record")
+
+        let names = [
+            "Кириллица один.png",
+            "Кириллица два.png",
+        ]
+        let urls = names.map { URL(fileURLWithPath: "/tmp").appendingPathComponent($0) }
+        let dragIn = try P.dragInMessage(handle: 42, fileURLs: urls)
+        let reply = P.dragOutReply(header: dragIn.prefix(16), compressed: dragIn.dropFirst(16))
+        XCTAssertEqual(reply.paths, urls.map(\.path))
+
+        for name in names {
+            let item = P.itemMessage(session: 1, item: .init(kind: .file, name: name, level: 0, dataSize: 1234))
+            guard case .item(1, let parsed)? = P.serverMessage(payload: item.dropFirst(6)) else {
+                return XCTFail("Failed to parse Cyrillic item \(name)")
+            }
+            XCTAssertEqual(parsed.name, name)
+            XCTAssertEqual(parsed.dataSize, 1234)
+        }
+    }
+
+    /// Concurrent file-upload chunks (including an oversized split payload) and
+    /// high-priority pointer events must stay serialized on the wire so stateful
+    /// ComCryption records never reorder and split payloads never interleave.
+    func testConcurrentFileUploadAndInputPreserveComCryptionOrderAndAtomicity() async throws {
+        let connection = YieldingSendRFBConnection()
+        let session = TransportSession(
+            host: "apple.test", port: 5900, password: "",
+            preferredEncodings: [.raw], connection: connection)
+        let key = Data((0..<16).map(UInt8.init))
+        let iv = Data((16..<32).map(UInt8.init))
+        try await session.configureAppleMediaComCryptionForTesting(key: key, iv: iv)
+
+        let chunkCount = 12
+        let fullChunk = P.fileDataMessage(session: 1, bytes: Data(repeating: 0x5A, count: P.dataChunkSize))
+        // Exceeds appleMediaMaxRecordPayload so it exercises the multi-record split path.
+        let oversizedPayload = P.fileDataMessage(
+            session: 1,
+            bytes: Data(repeating: 0xC3, count: TransportSession.appleMediaMaxRecordPayload + 4096))
+
+        let uploadTask = Task.detached(priority: .utility) {
+            try await session.sendAppleFileTransferMessage(
+                P.startUploadMessage(session: 1, destinationPath: "/Users/x/Desktop"))
+            try await session.sendAppleFileTransferMessage(
+                P.itemMessage(
+                    session: 1,
+                    item: .init(
+                        kind: .file,
+                        name: "Кириллица один.png",
+                        level: 0,
+                        dataSize: UInt64(P.dataChunkSize * chunkCount))))
+            for _ in 0..<chunkCount {
+                try await session.sendAppleFileTransferMessage(fullChunk)
+            }
+            try await session.sendAppleFileTransferMessage(oversizedPayload)
+            try await session.sendAppleFileTransferMessage(P.endSessionMessage(session: 1))
+        }
+
+        let inputTask = Task(priority: .userInitiated) {
+            for i in 0..<24 {
+                try await session.sendPointerEvent(buttonMask: 0, x: UInt16(100 + i), y: UInt16(200 + i))
+            }
+        }
+
+        try await uploadTask.value
+        try await inputTask.value
+
+        let wire = await connection.sentBytes()
+        let receiver = try AppleComCryptionChannel(key: key, iv: iv)
+        var cursor = wire.startIndex
+        var expectedPacketID: UInt32 = 0
+        var decryptedRecords: [Data] = []
+        while cursor < wire.endIndex {
+            XCTAssertLessThanOrEqual(cursor + 2, wire.endIndex)
+            let frameLength = Int(wire[cursor]) << 8 | Int(wire[cursor + 1])
+            cursor += 2
+            XCTAssertLessThanOrEqual(cursor + frameLength, wire.endIndex)
+            let encrypted = Data(wire[cursor..<(cursor + frameLength)])
+            cursor += frameLength
+            let record = try receiver.decryptRecord(encrypted, expectedPacketID: expectedPacketID)
+            XCTAssertEqual(record.packetID, expectedPacketID, "ComCryption packetID went out of order")
+            expectedPacketID &+= 1
+            decryptedRecords.append(record.payload)
+        }
+
+        // Every 32 KiB fileDataMessage must have landed in a single unsplit record.
+        let singleRecordChunks = decryptedRecords.filter { $0 == fullChunk }
+        XCTAssertEqual(singleRecordChunks.count, chunkCount)
+
+        // The oversized payload's two split records must be immediately adjacent
+        // with no pointer event interleaved between them.
+        let splitFirst = Data(oversizedPayload.prefix(TransportSession.appleMediaMaxRecordPayload))
+        let splitSecond = Data(oversizedPayload.dropFirst(TransportSession.appleMediaMaxRecordPayload))
+        let splitIndex = try XCTUnwrap(decryptedRecords.firstIndex(of: splitFirst))
+        XCTAssertLessThan(splitIndex + 1, decryptedRecords.count)
+        XCTAssertEqual(decryptedRecords[splitIndex + 1], splitSecond)
+
+        // All 24 pointer events must also be intact.
+        let pointerRecords = decryptedRecords.filter { $0.count == 6 && $0[0] == 5 }
+        XCTAssertEqual(pointerRecords.count, 24)
+    }
+}
+
+/// Minimal `RFBConnection` whose `send(_:)` suspends across a real timer tick so
+/// concurrent callers on `TransportSession` reliably overlap if not serialized.
+private actor YieldingSendRFBConnection: RFBConnection {
+    private var sent = Data()
+
+    func sentBytes() -> Data { sent }
+    func connect() async throws {}
+    func read(exactly _: Int) async throws -> Data { throw VNCProtocolError.connectionClosed }
+    func read(upTo _: Int) async throws -> Data { throw VNCProtocolError.connectionClosed }
+    func send(_ data: Data) async throws {
+        try await Task.sleep(for: .milliseconds(1))
+        sent.append(data)
+    }
+    func close() {}
+    func setDisconnectHandler(_: (@Sendable (VNCProtocolError) -> Void)?) {}
 }

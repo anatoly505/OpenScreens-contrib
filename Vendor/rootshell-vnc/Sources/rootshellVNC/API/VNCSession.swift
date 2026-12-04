@@ -4372,12 +4372,12 @@ public final class VNCSession {
                         await transport.disconnect()
                     }
                     if !Self.isRetryableConnectionError(error) {
-                        self.cleanupTransport(clearCredentials: false)
                         // A bad password or an unsupported version does not
                         // become correct by dialing again, so this failure is
                         // the user's to resolve and must survive an app switch.
                         self.automaticRecoveryDeclined = true
                         self.connectionState = .failed(error.localizedDescription)
+                        self.cleanupTransport(clearCredentials: false)
                         return
                     }
                 } catch {
@@ -4389,11 +4389,11 @@ public final class VNCSession {
                 }
             }
 
-            self.cleanupTransport(clearCredentials: false)
             self.connectionState = .failed(
                 String(
                     localized: "Couldn’t reconnect after \(maximumAttempts) attempts. Check the network or server, then try again.",
                     bundle: .module))
+            self.cleanupTransport(clearCredentials: false)
         }
     }
 
@@ -4431,6 +4431,10 @@ public final class VNCSession {
     /// live server dropping out.
     func simulateReconnectingForTesting() {
         connectionState = .reconnecting(attempt: 1, delay: 0)
+    }
+
+    func setTransportForTesting(_ transport: TransportSession?) {
+        transportSession = transport
     }
 
     /// Append input to one ordered, bounded pump. Redundant pointer positions
