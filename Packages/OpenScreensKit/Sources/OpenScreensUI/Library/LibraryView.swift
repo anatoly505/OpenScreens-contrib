@@ -15,6 +15,7 @@ public struct LibraryView: View {
     @State private var selection = Set<Computer.ID>()
     @State private var editor: ComputerEditor.Request?
     @State private var showsQuickConnect = false
+    @State private var pendingExternalTarget: ConnectionTarget?
     @State private var pendingDeletion: Set<Computer.ID> = []
     @State private var showsDeleteConfirmation = false
     #if os(iOS)
@@ -71,13 +72,39 @@ public struct LibraryView: View {
             Text("Saved passwords for the deleted computers are removed from the keychain too.")
         }
         .environment(\.libraryActions, actions)
+        .alert(
+            "Connect to \(pendingExternalTarget?.host ?? "")?",
+            isPresented: Binding(
+                get: { pendingExternalTarget != nil },
+                set: { if !$0 { pendingExternalTarget = nil } }),
+            presenting: pendingExternalTarget
+        ) { target in
+            Button("Connect") {
+                pendingExternalTarget = nil
+                connect(to: target)
+            }
+            Button("Cancel", role: .cancel) {
+                pendingExternalTarget = nil
+            }
+        } message: { target in
+            if model.library.existingComputer(host: target.host, port: target.port) != nil {
+                Text("An external link asked OpenScreens to connect to \(target.host):\(target.port) using your saved computer settings.")
+            } else {
+                Text("An external link asked OpenScreens to connect to \(target.host):\(target.port). Only connect to computers you trust.")
+            }
+        }
         .onOpenURL { url in
             if let link = AppLink(url: url) {
                 open(link)
             }
         }
         .onChange(of: model.pendingLink, initial: true) { _, link in
-            guard let link else { return }
+            guard let link, !model.isLocked else { return }
+            model.pendingLink = nil
+            open(link)
+        }
+        .onChange(of: model.isLocked) { _, locked in
+            guard !locked, let link = model.pendingLink else { return }
             model.pendingLink = nil
             open(link)
         }
@@ -375,13 +402,18 @@ public struct LibraryView: View {
     }
 
     private func open(_ link: AppLink) {
+        if model.isLocked {
+            model.pendingLink = link
+            Task { await model.lock.unlock() }
+            return
+        }
         switch link {
         case .computer(let id):
             if let computer = model.library.computer(id) {
                 connect(to: computer)
             }
         case .target(let target):
-            connect(to: target)
+            pendingExternalTarget = target
         }
     }
 

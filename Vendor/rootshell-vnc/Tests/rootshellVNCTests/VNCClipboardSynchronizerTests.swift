@@ -171,6 +171,33 @@ final class VNCClipboardSynchronizerTests: XCTestCase {
         XCTAssertTrue(sent.isEmpty)
     }
 
+    func testSyncLocalClipboardBeforePasteFlushesPreConnectAndPendingCopies() {
+        let clipboard = FakeClipboard()
+        clipboard.copyOnDevice("copied before connect")
+        var sent: [String] = []
+        let synchronizer = makeSynchronizer(clipboard: clipboard) { sent.append($0) }
+        synchronizer.sharedClipboardEnabled = true
+        XCTAssertTrue(sent.isEmpty)
+
+        // First paste flushes what was already on the local clipboard.
+        synchronizer.syncLocalClipboardBeforePaste()
+        XCTAssertEqual(sent, ["copied before connect"])
+
+        // A second paste without any local change must not resend.
+        synchronizer.syncLocalClipboardBeforePaste()
+        XCTAssertEqual(sent, ["copied before connect"])
+
+        // After the remote Mac publishes its clipboard, pasting must not overwrite it.
+        synchronizer.receiveRemoteClipboardText("copied on remote")
+        synchronizer.syncLocalClipboardBeforePaste()
+        XCTAssertEqual(sent, ["copied before connect"])
+
+        // A new local copy (before the polling timer runs) flushes immediately on paste.
+        clipboard.copyOnDevice("fresh local copy")
+        synchronizer.syncLocalClipboardBeforePaste()
+        XCTAssertEqual(sent, ["copied before connect", "fresh local copy"])
+    }
+
     func testSharedClipboardTransfersBothDirectionsWithoutEcho() {
         let clipboard = FakeClipboard()
         var sent: [String] = []

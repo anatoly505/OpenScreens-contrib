@@ -90,11 +90,16 @@ public final class RemoteCanvasView: NSView {
                 track(.focus)
             }
             NotificationCenter.default.addObserver(
+                self, selector: #selector(windowDidBecomeKey),
+                name: NSWindow.didBecomeKeyNotification, object: window)
+            NotificationCenter.default.addObserver(
                 self, selector: #selector(windowDidResignKey),
                 name: NSWindow.didResignKeyNotification, object: window)
+            session.clipboard.setHostWindowActive(window?.isKeyWindow ?? true)
         } else {
             isTracking = false
             NotificationCenter.default.removeObserver(self)
+            session.clipboard.setHostWindowActive(false)
             releaseAllInput()
             stopEdgePan()
         }
@@ -105,7 +110,12 @@ public final class RemoteCanvasView: NSView {
         needsLayout = true
     }
 
+    @objc private func windowDidBecomeKey() {
+        session.clipboard.setHostWindowActive(true)
+    }
+
     @objc private func windowDidResignKey() {
+        session.clipboard.setHostWindowActive(false)
         releaseAllInput()
     }
 
@@ -497,13 +507,46 @@ public final class RemoteCanvasView: NSView {
     public override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard window?.firstResponder === self,
               session.canSendInput,
-              session.settings.captureSystemShortcuts,
-              event.type == .keyDown,
-              pointerIsInside else {
+              event.type == .keyDown else {
             return super.performKeyEquivalent(with: event)
         }
-        keyDown(with: event)
-        return true
+        if session.settings.captureSystemShortcuts, pointerIsInside {
+            keyDown(with: event)
+            return true
+        }
+        // Standard editing shortcuts (⌘C/⌘V/⌘X/⌘A/⌘Z) belong to the focused
+        // remote screen even when the pointer is outside the canvas or system
+        // shortcut capture is turned off — otherwise AppKit routes them to the
+        // local Edit menu where they beep and never reach the remote computer.
+        let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if mods == .command || mods == [.command, .shift], isEditingShortcutKey(event) {
+            keyDown(with: event)
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    private func isEditingShortcutKey(_ event: NSEvent) -> Bool {
+        let editingKeys: Set<String> = ["v", "c", "x", "a", "z"]
+        if let key = event.charactersIgnoringModifiers?.lowercased(),
+           editingKeys.contains(key) {
+            return true
+        }
+        if let usKey = KeyCodes.usCharacter(forMacKeyCode: event.keyCode) {
+            return editingKeys.contains(String(usKey).lowercased())
+        }
+        return false
+    }
+
+    private func isPasteShortcut(_ event: NSEvent) -> Bool {
+        let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        guard mods.contains(.command), !mods.contains(.control) else { return false }
+        if event.charactersIgnoringModifiers?.lowercased() == "v" {
+            return true
+        }
+        return KeyCodes.usCharacter(forMacKeyCode: event.keyCode).map {
+            String($0).lowercased() == "v"
+        } ?? false
     }
 
     private var pointerIsInside: Bool {
@@ -513,6 +556,12 @@ public final class RemoteCanvasView: NSView {
 
     public override func keyDown(with event: NSEvent) {
         guard session.canSendInput else { return }
+        if isPasteShortcut(event) {
+            // Flush any pending local clipboard change into the FIFO input
+            // queue ahead of ⌘V so the remote Mac always pastes the latest
+            // local clipboard.
+            session.clipboard.syncLocalClipboardBeforePaste()
+        }
         session.hardwareKeyDown(stroke(for: event))
         if event.modifierFlags.contains(.command) {
             // AppKit never delivers the key-up of a key pressed with Command
